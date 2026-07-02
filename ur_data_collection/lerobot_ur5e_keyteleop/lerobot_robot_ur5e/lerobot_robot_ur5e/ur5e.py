@@ -134,42 +134,16 @@ class UR5e(Robot):
 
     @property
     def _motors_ft(self) -> dict[str, type]:
-        joint_pos_features = {f"joint_{i}.pos": float for i in range(1, 7)}
-        gripper_features = {
-            "gripper_raw_position": float,
-            "gripper_raw_bin": float,
-            "gripper_action_bin": float,
-        }
-        tcp_pose_features = {f"tcp_pose.{axis}": float for axis in ["x", "y", "z", "rx", "ry", "rz"]}
-        tcp_vel_features = {f"tcp_speed.{axis}": float for axis in ["x", "y", "z", "rx", "ry", "rz"]}
-        tcp_force_features = {f"tcp_force.{axis}": float for axis in ["x", "y", "z"]}
-        tcp_torque_features = {f"tcp_force.{axis}": float for axis in ["rx", "ry", "rz"]}
-        remaining_features = {
-            **{f"joint_{i}.vel": float for i in range(1, 7)},
-            **{f"joint_{i}.acc": float for i in range(1, 7)},
-            **{f"joint_{i}.force": float for i in range(1, 7)},
-            **{f"tcp_acc.{axis}": float for axis in ["x", "y", "z"]},
-        }
-        return {
-            **joint_pos_features,
-            **gripper_features,
-            **tcp_pose_features,
-            **tcp_vel_features,
-            **tcp_force_features,
-            **tcp_torque_features,
-            **remaining_features,
-        }
+        """7-D proprioceptive state for SmolVLA: 6 joint angles + 1 gripper."""
+        features: dict[str, type] = {f"joint_{i}.pos": float for i in range(1, 7)}
+        if self.config.use_gripper:
+            features["gripper_raw_position"] = float
+        return features
 
     @property
     def action_features(self) -> dict[str, type]:
-        features = {
-            "delta_x": float,
-            "delta_y": float,
-            "delta_z": float,
-            "delta_rx": float,
-            "delta_ry": float,
-            "delta_rz": float,
-        }
+        """7-D joint-space action for SmolVLA: 6 joint angles + 1 gripper."""
+        features: dict[str, type] = {f"joint_{i}.pos": float for i in range(1, 7)}
         if self.config.use_gripper:
             features["gripper_position"] = float
         return features
@@ -270,32 +244,24 @@ class UR5e(Robot):
 
         t_start = None
 
-        action_keys = ("delta_x", "delta_y", "delta_z", "delta_rx", "delta_ry", "delta_rz")
-        if all(key in action for key in action_keys):
+        # Joint-space action: [joint_1.pos … joint_6.pos]
+        joint_keys = tuple(f"joint_{i}.pos" for i in range(1, 7))
+        if all(k in action for k in joint_keys):
+            target_q = [float(action[k]) for k in joint_keys]
             if not self.config.debug:
-                if self.config.control_space == "force":
-                    ft_target = self._calculate_ft_target(action)
-                    t_start = self._arm["rtde_c"].initPeriod()
-                    self._arm["rtde_c"].forceMode(
-                        self.task_frame,
-                        self.config.select_vector,
-                        ft_target,
-                        self.type,
-                        self.config.force_limit,
-                    )
-                elif self.config.control_space == "position":
-                    target_pose = self._target_pose_from_action(action)
-                    t_start = self._arm["rtde_c"].initPeriod()
-                    self._arm["rtde_c"].servoL(
-                        target_pose,
-                        self.config.speed,
-                        self.config.acceleration,
-                        self.config.servo_time,
-                        self.config.lookahead_time,
-                        self.config.gain,
-                    )
+                t_start = self._arm["rtde_c"].initPeriod()
+                self._arm["rtde_c"].servoJ(
+                    target_q,
+                    self.config.speed,
+                    self.config.acceleration,
+                    self.config.servo_time,
+                    self.config.lookahead_time,
+                    self.config.gain,
+                )
         else:
-            raise ValueError(f"Keyboard UR5e action must contain {', '.join(action_keys)}.")
+            raise ValueError(
+                f"UR5e joint-space action must contain {joint_keys}. Got: {list(action.keys())}"
+            )
 
         # Gripper: command is a float; >= close_threshold → close, else open
         if "gripper_position" in action and self.config.use_gripper:
@@ -356,24 +322,8 @@ class UR5e(Robot):
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
+        # ── Proprioceptive state: 6 joint angles + 1 gripper (7-D) ──────────
         joint_position = self._arm["rtde_r"].getActualQ()
-        joint_velocity = self._arm["rtde_r"].getActualQd()
-        joint_acceleration = self._arm["rtde_r"].getTargetQdd()
-        # getJointTorques() requires RTDEControlInterface — skip in observer mode
-        if self.config.observer_mode:
-            joint_force = [0.0] * 6
-        else:
-            joint_force = self._arm["rtde_c"].getJointTorques()
-        tcp_pose = self.get_ee_pose()
-        if self.config.reference_frame == "base":
-            observation_tcp_pose = self._pose_euler(tcp_pose)
-        elif self.config.reference_frame == "tcp":
-            observation_tcp_pose = self._relative_pose_euler(tcp_pose)
-        else:
-            raise ValueError(f"Unsupported reference_frame: {self.config.reference_frame}")
-        tcp_speed = self._arm["rtde_r"].getActualTCPSpeed()
-        tcp_acceleration = self._arm["rtde_r"].getActualToolAccelerometer()
-        tcp_force = self._arm["rtde_r"].getActualTCPForce()
 
         obs_dict = {}
 
@@ -385,48 +335,23 @@ class UR5e(Robot):
             if self.config.observer_mode:
                 # In observer mode: read the actual digital output bit from RTDE.
                 # Bit 16 = Tool Digital Out 0 (the gripper close pin on UR5e tool flange).
-                # High (True) = Closed, Low (False) = Open — matches extract_gripper_status() convention.
+                # High (True) = Closed, Low (False) = Open
                 raw_bits = self._arm["rtde_r"].getActualDigitalOutputBits()
                 gripper_actually_closed = bool((raw_bits >> 16) & 1)
                 self._gripper_closed = gripper_actually_closed
-            gripper_closed_float = 0.0 if self._gripper_closed else 1.0
-            obs_dict["gripper_raw_position"] = gripper_closed_float
-            obs_dict["gripper_raw_bin"] = float(self._gripper_closed)
-            obs_dict["gripper_action_bin"] = float(self._gripper_closed)
+            # 1.0 = open, 0.0 = closed  (matches SO-101 convention)
+            obs_dict["gripper_raw_position"] = 0.0 if self._gripper_closed else 1.0
         else:
             obs_dict["gripper_raw_position"] = 0.0
-            obs_dict["gripper_raw_bin"] = 0.0
-            obs_dict["gripper_action_bin"] = 0.0
 
-        axes = ["x", "y", "z", "rx", "ry", "rz"]
-        for i, axis in enumerate(axes):
-            obs_dict[f"tcp_pose.{axis}"] = observation_tcp_pose[i]
-
-        for i, axis in enumerate(axes):
-            obs_dict[f"tcp_speed.{axis}"] = tcp_speed[i]
-
-        for i, axis in enumerate(["x", "y", "z"]):
-            obs_dict[f"tcp_force.{axis}"] = tcp_force[i]
-
-        for i, axis in enumerate(["rx", "ry", "rz"], start=3):
-            obs_dict[f"tcp_force.{axis}"] = tcp_force[i]
-
-        for i in range(len(joint_position)):
-            obs_dict[f"joint_{i+1}.vel"] = joint_velocity[i]
-            obs_dict[f"joint_{i+1}.acc"] = joint_acceleration[i]
-            obs_dict[f"joint_{i+1}.force"] = joint_force[i]
-
-        for i, axis in enumerate(["x", "y", "z"]):
-            obs_dict[f"tcp_acc.{axis}"] = tcp_acceleration[i]
-
-        # Capture images from cameras
+        # ── Camera frames ────────────────────────────────────────────────────
         for cam_key, cam in self.cameras.items():
             start = time.perf_counter()
             obs_dict[cam_key] = cam.read()
             dt_ms = (time.perf_counter() - start) * 1e3
             logger.debug(f"{self} read {cam_key}: {dt_ms:.1f}ms")
-        self._prev_observation = obs_dict
 
+        self._prev_observation = obs_dict
         return obs_dict
 
     # ------------------------------------------------------------------
