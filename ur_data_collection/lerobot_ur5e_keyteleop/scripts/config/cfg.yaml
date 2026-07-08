@@ -1,5 +1,5 @@
 record:
-  repo_id: &repo_id "scylearning/insert_object_into_hole"
+  repo_id: &repo_id "scylearning/pick_and_place_green_cube"
   user_notes:  # any additional notes about the dataset
   fps: 15 # dataset and camera frame rate
 
@@ -49,16 +49,16 @@ record:
     force_rot_step_size: 0.05 
 
   task:
-    description: "Pick and Place the pink object" 
-    num_episodes: 150 
+    description: "pick and place green cube" 
+    num_episodes: 30 
     display: True 
     resume: False
     resume_dataset: scylearning/insert_small_reagent_bottle_into_rack_20260516_v01 
 
   time:
-    episode_time_sec: 600 
-    reset_time_sec: 600 
-    save_meta_period: 1 
+    episode_time_sec: 120 
+    reset_time_sec: 180 
+    save_meta_period: 5 
 
   # ── FIXED CAMERA PORTS: Shifted to 12 and 13 ──
   camera:

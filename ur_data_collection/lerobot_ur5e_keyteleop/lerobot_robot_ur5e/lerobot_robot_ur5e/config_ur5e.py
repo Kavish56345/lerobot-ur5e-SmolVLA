@@ -43,6 +43,6 @@ class UR5eConfig(RobotConfig):
     # If your TCP offset is zero (flange = TCP), leave as default all-zeros.
     observer_tcp_offset: list = field(default_factory=lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     cameras: dict = field(default_factory=lambda: {
-        "overhead": OpenCVCameraConfig(index_or_path=Path("/dev/video4"), fps=30, width=640, height=480),
-        "wrist": OpenCVCameraConfig(index_or_path=Path("/dev/video6"), fps=30, width=640, height=480),
+        "overhead": OpenCVCameraConfig(index_or_path=Path("/dev/video5"), fps=30, width=640, height=480),
+        "wrist": OpenCVCameraConfig(index_or_path=Path("/dev/video7"), fps=30, width=640, height=480),
     })

@@ -309,7 +309,7 @@ def run_record(record_cfg: RecordConfig, external_events: dict | None = None):
             )
 
             if hasattr(robot, "cameras") and len(robot.cameras) > 0:
-                dataset.start_image_writer()
+                dataset.start_image_writer(num_processes=2, num_threads=2)
             sanity_check_dataset_robot_compatibility(dataset, robot, record_cfg.fps, dataset_features)
         else:
             dataset = LeRobotDataset.create(
@@ -318,7 +318,8 @@ def run_record(record_cfg: RecordConfig, external_events: dict | None = None):
                 features=dataset_features,
                 robot_type=robot.name,
                 use_videos=True,
-                image_writer_threads=4,
+                image_writer_processes=2,
+                image_writer_threads=2,
             )
 
         # Set the episode metadata buffer size to 1, so that each episode is saved immediately
