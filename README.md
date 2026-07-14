@@ -1,80 +1,131 @@
-# UR5e LeRobot Integration
-This repository integrates a UR5e robotic arm into the [Hugging Face LeRobot](https://github.com/huggingface/lerobot) data collection pipeline. It implements direct RTDE control for the arm, RTDE Digital I/O for the gripper, and supports dual OpenCV camera inputs (wrist and overhead) for Vision-Language Action (VLA) data recording.
+# LeRobot UR5e Teleoperation & VLA Inference (`lerobot`, forked)
 
-## Hardware Setup
-- **Robot Arm**: Universal Robots UR5e
-- **Controller IP**: `172.22.22.2`
-- **Gripper**: Commanded via RTDE Tool Digital I/O (Pin 0 for open/close, Pin 1 for profile)
-- **Cameras**: 2x Lenovo USB Cameras (Overhead at `/dev/video4`, Wrist at `/dev/video6`)
+Custom fork of HuggingFace's `lerobot`, adding a UR5e robot integration:
+LeRobot-format dataset recording during Pika teleoperation, and closed-loop
+SmolVLA inference on the physical arm.
 
-## Installation
+> **This is a modified fork, not a plugin on top of clean upstream LeRobot.**
+> Four files inside `src/lerobot/` itself have been patched (see
+> [Framework Patches](#framework-patches-not-just-plugin-code) below). A
+> fresh `pip install lerobot` would silently lose all of them — always
+> install from this fork.
 
-### 1. Enable LeRobot Workspace
-The integration depends on `lerobot` being installed in editable mode from the local workspace (`src/lerobot`) to ensure all dataset feature APIs (like `hw_to_dataset_features`) are available.
+## Relationship to `pika_ws`
 
-```bash
-conda activate lerobot
-cd ~/lerobot
-pip install -e . --no-deps
-```
+Same physical UR5e, same two USB cameras (nominally `/dev/video4`
+overhead / `/dev/video6` wrist — indices can shift on reconnect, not a bug
+to chase). Two distinct usage modes, never run both control paths at once:
 
-### 2. Install UR5e Plugins
-The UR5e integration is split into three companion packages. Install them in editable mode:
+- **Teleop recording**: `pika_ws`'s `vla_arm_complete.py` holds the sole
+  RTDE **write** connection (drives the arm from Pika input).
+  `run_record.py` here connects in `observer_mode=True`
+  (`RTDEReceiveInterface` only) — **read-only**, just logging joint/TCP
+  state alongside the two camera feeds. The UR controller permits multiple
+  RTDE readers but only one writer, which is what makes this safe.
+- **Standalone inference**: `run_inference.py` owns both read *and* write
+  RTDE connections itself. `pika_ws` is not involved at all in this mode.
 
-```bash
-cd ~/lerobot
-pip install -e ur_data_collection/lerobot_ur5e_keyteleop/lerobot_robot_ur5e/ \
-            -e ur_data_collection/lerobot_ur5e_keyteleop/lerobot_teleoperator_ur5e/ \
-            -e ur_data_collection/lerobot_ur5e_keyteleop/
-```
+## 🛠 Tech Stack
 
-This installs the `ur5e_robot` factory endpoints, the custom `ur5e_keyboard` teleoperator, and the backend data collection scripts.
+- HuggingFace LeRobot (this fork), dataset schema v2.1/v3.0 compatible
+- UR5e via RTDE — `speedJ`/`moveJ` (joint) or `speedL` (Cartesian)
+- Tkinter GUI for recording (event-driven, not global-keyboard-hook based
+  — chosen specifically because `pynput`-style hooks don't work on
+  Wayland)
+- Dual OpenCV camera streams
+- PyTorch + HuggingFace Hub for SmolVLA policy loading/inference
 
-## System Architecture & Fixes Applied
-
-To make the UR5e plugin compliant with the latest LeRobot API and the specific hardware setup, several deep integration modifications were completed:
-
-### Action / Observation Pipeline
-- **Factory Registration**: The UR5e robot class is registered in `RobotConfig` as `"ur5e_robot"`, bypassing draccus configuration auto-discovery by injecting it directly into `lerobot/robots/utils.py`.
-- **Gripper Rewrite**: Removed all legacy `pyDHgripper` USB serial control. The gripper is now mapped entirely through `RTDEIOInterface.setToolDigitalOut`. The state is tracked locally inside `ur5e.py` without requiring an encoder readback, using an action threshold (`0.5`) to trigger binary open/close states.
-- **Camera Configuration**: Legacy RealSense dependency was stripped from `run_record.py`. Instead, dual `OpenCVCameraConfig` objects are instantiated strictly within `config_ur5e.py`, matching the framework's native `make_cameras_from_configs()` paradigm.
-
-### Backend Fixes
-- **FFMPEG Property Rejection**: Fixed an OpenCV `RuntimeError` where the FFMPEG backend silently rejected frame rate (`cv2.CAP_PROP_FPS`) and resolution configuration sets (`success=False`). The `camera_opencv.py` validation logic was patched to ignore the boolean success flag and only strictly validate the physical hardware readback value (`actual_fps == 30.0`).
-- **Feature Schema Upgrade**: Upgraded `run_record.py` to use `hw_to_dataset_features` instead of the deprecated `make_dataset_features` API, ensuring HF Dataset compatibility.
-- **Data Cleanup Guards**: Fixed a segmentation fault triggering when `ur5e-record` terminated early. Wrapped `teleop.disconnect()` behind an `.is_connected` guard.
-
-## How to Record Data
-
-### 1. Safe Dry Run (Validation Mode)
-To spin up the script, open cameras, and render the `rerun.io` visualizer **without activating robot motion**, use the debug flag. This also bypasses the gripper IO.
+## ⚙️ Setup
 
 ```bash
-conda activate lerobot
-cd ~/lerobot
-ur5e-record --robot.use_gripper=false --robot.debug=true
+git clone <this-fork> /home/adminc/lerobot
+cd /home/adminc/lerobot
+pip install -e .
+
+cd ur_data_collection/lerobot_ur5e_keyteleop
+pip install -e .
 ```
 
-### 2. Live Data Collection
-Ensure the UR5e teach pendant is switched into **Remote Control** mode so RTDE can assume command. 
+Ensure the UR5e is reachable at `172.22.22.2` (adjust in `cfg.yaml` if
+needed) and both cameras are connected.
+
+## 🚀 Execution
+
+### 1. Dataset recording (correct entry point matters)
 
 ```bash
-ur5e-record
+cd /home/adminc/lerobot/ur_data_collection/lerobot_ur5e_keyteleop
+python scripts/core/run_record_gui.py
 ```
-*(Note: Default configurations are loaded from `ur_data_collection/lerobot_ur5e_keyteleop/scripts/config/cfg.yaml`, which sets the episode times, FPS, and dataset repository).*
 
-### 3. Keyboard Teleoperation
-When recording, the following keybinds control the arm in Cartesian space:
-- **X-axis**: W (forward) / S (back)
-- **Y-axis**: A (left) / D (right)
-- **Z-axis**: Q (up) / E (down)
-- **Rotation**: R/T (Rx), F/G (Ry), V/B (Rz)
-- **Gripper**: L (close) / O (open)
+**Use this exact command.** Two other ways of starting a recording session
+exist in this codebase and must **not** be used:
+- `ur5e-record` (the stock LeRobot CLI entry point) opens a full
+  `RTDEControlInterface` — this **conflicts** with `vla_arm_complete.py`
+  holding the write connection during teleop recording.
+- `ur5e_new.py` is an early HDF5-only prototype, not LeRobot-compatible.
 
-### 4. Saving & Visualizing Episodes
-Once an episode completes (or you press the stop key), the pipeline saves the episode to `~/.cache/huggingface/lerobot/<repo_id>`.
+Controls in the GUI:
+- **Space** — start recording current episode
+- **Right (→)** — save episode & advance
+- **Left (←)** — discard & re-record
+- **Escape** — stop session & finalize dataset
 
-To visualize the live streams during recording, open the link printed to your terminal:
-`Connect by running rerun --connect rerun+http://127.0.0.1:9876/proxy`
+Configuration (fps, task description, camera indices, episode count) is
+in `scripts/config/cfg.yaml`.
 
-You will see synchronous timelines for TCP actions (`action.delta_x`, etc.), actual joint positions, and dual RGB camera streams (`observation.overhead`, `observation.wrist`).
+**Known limitation**: camera device paths are currently hardcoded in
+Python rather than read from `cfg.yaml`'s `camera:` section, despite that
+section existing and looking authoritative. Not fixed — low priority
+since the same physical camera addresses are used every session.
+
+### 2. Live SmolVLA inference
+
+```bash
+cd /home/adminc/lerobot/ur_data_collection/lerobot_ur5e_keyteleop/scripts/core
+
+# Default: joint-space control (moveJ), default policy
+python run_inference.py
+
+# Cartesian mode with a custom policy/prompt
+python run_inference.py --mode cartesian \
+  --policy TahsinOP/smolvla_ur5e_insert_policy \
+  --task "Pick and Place the pink object"
+
+# Dry-run (no robot movement)
+python run_inference.py --dry-run
+```
+
+## Framework Patches (not just plugin code)
+
+These are edits inside `src/lerobot/` itself — part of what makes this a
+fork rather than an installable extension:
+
+| File | Change | Why |
+|---|---|---|
+| `cameras/opencv/camera_opencv.py` | Fixed fps-validation float/int comparison bug | Was falsely rejecting valid camera fps values |
+| `robots/utils.py` | Registered UR5e in the robot factory dispatch | Needed so `lerobot`'s generic tooling recognizes `ur5e_robot` |
+| `utils/control_utils.py` | Added space-bar handling to `init_keyboard_listener()` | Supports the GUI's recording trigger |
+| `datasets/video_utils.py` | Encoder defaults changed `libsvtav1`→`h264`, `crf` 30→23, `g` 2→10 | AV1 encoding was the dominant cost in the ~90s inter-episode wait; H.264 cut this to ~15–20s with no training-quality impact (still `.mp4`, decoder-agnostic) |
+
+## Known Gaps / Future Work
+
+1. **Camera paths hardcoded, not read from `cfg.yaml`** — works today
+   because the same camera addresses are used every time; would need
+   fixing if camera wiring changes.
+2. **Real-Time Chunking (RTC)** — the installed `lerobot` version doesn't
+   support it; `rtc_config` is stripped from policy configs before
+   loading to avoid a crash. Chunk-boundary smoothing is currently absent.
+   Flagged for a future `lerobot` version upgrade.
+3. **Gripper action threshold** (`close_threshold`/`gripper_bin_threshold`)
+   — `run_inference.py` currently hardcodes these to match `cfg.yaml`'s
+   recording-time values (0.7 / 0.98) instead of the SDK defaults (0.5),
+   and a hold/debounce veto against chunk-boundary flip-flopping is
+   implemented. This addresses the oscillating grasp/drop issue seen
+   earlier, but **has not yet been independently confirmed fixed on
+   hardware** — treat as still-open until validated on a live run.
+4. **~15–20s residual recording delay** — down from ~90s after: (a)
+   switching to H.264, (b) reducing `compute_episode_stats()`'s PNG
+   sample count, (c) parallelizing the image-writer across 2–4 worker
+   processes so it no longer blocks the main thread. Considered resolved
+   for practical purposes.
